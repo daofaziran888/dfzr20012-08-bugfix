@@ -17,6 +17,28 @@ class RiskEntryService(BaseModuleService):
     ACTION_RULES = {"登记风险": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"}
     NEGATIVE_ACTIONS = ["撤回记录"]
 
+    @staticmethod
+    def _with_provenance(row: dict[str, Any]) -> dict[str, Any]:
+        """在风险条目上附上扫描轮次与规则启停凭据。
+
+        法务登记风险时据此判断该命中是否来自一笔有效的原始扫描；
+        停用规则之后这里仍显示当初扫描消费的凭据，历史证据不丢。
+        """
+        item = dict(row)
+        if row.get("_rule_credential"):
+            item["规则凭据"] = row["_rule_credential"]
+            item["扫描轮次"] = row.get("_scan_id")
+            item["规则启停"] = row.get("_rule_status")
+        return item
+
+    def list_entries(self, **kwargs: Any):
+        items, total = super().list_entries(**kwargs)
+        return [self._with_provenance(row) for row in items], total
+
+    def get_entry(self, entry_id: int) -> dict[str, Any] | None:
+        entry = super().get_entry(entry_id)
+        return self._with_provenance(entry) if entry else None
+
     def query_by_contract(self, contract_name: str) -> list[dict[str, Any]]:
         """按合同名称查询关联的所有风险记录。"""
         rows = store.rows(self.MODULE)
@@ -89,5 +111,25 @@ class RiskEntryService(BaseModuleService):
                 "abnormal": risk_entry.get("严重程度") == "高风险",
                 "_risk_id": risk_entry.get("id"),
                 "_linked_risk": risk_entry.get("登记编号", ""),
+                # 交接时随风险一起带出：该命中来自哪一轮有效扫描、哪份规则凭据。
+                "_scan_id": risk_entry.get("_scan_id"),
+                "_rule_id": risk_entry.get("_rule_id"),
+                "_rule_credential": risk_entry.get("_rule_credential"),
+                "_rule_revision": risk_entry.get("_rule_revision"),
             }
             repl_rows.append(repl_record)
+
+    def get_scan_provenance(self, entry_id: int) -> dict[str, Any] | None:
+        """返回一条风险记录对应的扫描与规则凭据，供法务核对来源。"""
+        entry = store.find(self.MODULE, entry_id)
+        if entry is None:
+            return None
+        return {
+            "risk_id": entry.get("id"),
+            "scan_id": entry.get("_scan_id"),
+            "rule_id": entry.get("_rule_id"),
+            "rule_status": entry.get("_rule_status"),
+            "rule_revision": entry.get("_rule_revision"),
+            "rule_credential": entry.get("_rule_credential"),
+        }
+

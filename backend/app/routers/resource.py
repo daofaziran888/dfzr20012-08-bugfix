@@ -41,6 +41,15 @@ def list_entries(
     return PageResult(items=items, total=total, page=page, size=size)
 
 
+@router.get("/{module}/rule-credentials", response_model=dict)
+def rule_credentials(module: str) -> dict[str, Any]:
+    """规则的当前启停凭据；扫描报告和风险交接据此核对实际消费的规则。"""
+    service = require_service(module)
+    if module != "rule_set":
+        raise HTTPException(status_code=404, detail=f"{module} 没有规则启停凭据")
+    return {"items": service.get_rule_credentials()}
+
+
 @router.get("/{module}/export")
 def export_entries(
     module: str,
@@ -85,14 +94,52 @@ def get_entry(module: str, entry_id: int) -> dict[str, Any]:
 @router.post("/{module}", response_model=ActionResult)
 def create_entry(module: str, payload: EntryPayload) -> ActionResult:
     service = require_service(module)
+    if module == "clause_scanner" and payload.values.get("_restore"):
+        values = dict(payload.values)
+        values.pop("_restore", None)
+        result = service.restore_scan(
+            str(values.get("被扫合同", "")),
+            str(values.get("扫描结果", "")),
+            values.get("_rule_states"),
+        )
+        entry = service.get_entry(result["scan_id"]) if result.get("scan_id") else None
+        return ActionResult(
+            ok=entry is not None,
+            message=(
+                f"扫描报告已恢复（第 {result['scan_id']} 号，{result['findings_count']} 项风险）"
+                if result.get("restored") else "扫描报告已登记"
+            ),
+            entry=entry,
+        )
     entry, missing = service.create_entry(payload.values)
     if missing:
         return ActionResult(ok=False, message=f"缺少必填字段：{'、'.join(missing)}")
     return ActionResult(ok=True, message=f"{service.ENTITY}已登记", entry=entry)
 
 
+@router.get("/{module}/{entry_id}/rule-credential", response_model=dict)
+def entry_rule_credential(module: str, entry_id: int) -> dict[str, Any]:
+    """扫描报告或风险记录的规则启停凭据，用于交接时核对命中的来源轮次。"""
+    service = require_service(module)
+    if module == "clause_scanner":
+        payload = service.get_scan_rule_credential(entry_id)
+    elif module == "risk_entry":
+        payload = service.get_scan_provenance(entry_id)
+    else:
+        raise HTTPException(status_code=404, detail=f"{module} 没有规则启停凭据")
+    if payload is None:
+        raise HTTPException(status_code=404, detail=f"{service.ENTITY} {entry_id} 不存在或已归档")
+    return payload
+
+
 @router.post("/{module}/{entry_id}/actions", response_model=ActionResult)
 def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResult:
     service = require_service(module)
+    if module == "rule_set":
+        try:
+            entry, message = service.run_action(entry_id, payload.action.strip())
+        except RuntimeError as error:
+            return ActionResult(ok=False, message=str(error))
+        return ActionResult(ok=entry is not None, message=message, entry=entry)
     entry, message = service.run_action(entry_id, payload.action.strip())
     return ActionResult(ok=entry is not None, message=message, entry=entry)
